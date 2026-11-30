@@ -86,6 +86,14 @@ game_reminders: {}
   #   start_offsets: ["-1h", "0m"]
   #   end_offsets: ["-48h", "-6h"]
 
+# 仅发截止提醒的玩法（按游戏及完整标题或带分隔符的标题前缀匹配）
+end_only_events: {}
+  # "崩坏：星穹铁道":
+  #   - "虚构叙事"
+  #   - "混沌回忆"
+  #   - "忘却之庭·混沌回忆"
+  #   - "末日幻影"
+
 # 通知通道配置（可同时启用多个）
 notifiers:
   - id: "my-ntfy"
@@ -123,6 +131,14 @@ llm_providers:
     base_url: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
     api_key: "${OPENAI_API_KEY:-}"
     model: "${OPENAI_MODEL:-gpt-4o-mini}"
+    timeout_seconds: 90
+
+  - id: "deepseek-search"
+    type: "openai_compat"
+    base_url: "https://api.deepseek.com"
+    api_key: "${DEEPSEEK_API_KEY:-}"
+    model: "deepseek-flash"
+    use_deepseek_search: true
     timeout_seconds: 90
 
   - id: "gemini-search"
@@ -191,6 +207,16 @@ sources:
       search_queries:
         - "鸣潮 国服 当前及即将开始的限时活动 网页活动 前瞻直播兑换码"
       extra_instructions: "优先采信官方公告与权威维基，给出精确到分钟的北京时间（+08:00）。"
+
+  # DeepSeek 原生联网收集示例（省略 game 时遍历 watched_games）
+  - id: "ai-deepseek-search"
+    type: "ai_collector"
+    enabled: false
+    options:
+      llm_provider: "deepseek-search"
+      search_queries:
+        - "{game} {region} 最新活动 游戏内活动 网页活动 开始时间 截止时间 官方公告"
+        - "{game} {region} 最新兑换码 前瞻兑换码 领取截止 失效时间 官方公告"
 
   # 4. 通用 iCalendar (.ics) 社区日历订阅源（零 Token，可直连 hoyo_calendar / ArkBulletinGPT 等开源日历）
   - id: "ical-arknights-example"

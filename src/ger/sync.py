@@ -13,7 +13,7 @@ from ger.dedup import review_gray_zone_duplicate
 from ger.dispatcher import build_enabled_notifiers, send_notification_to_all
 from ger.models import RawEvent, SyncReport, SyncSourceSummary, normalize_event_type
 from ger.notifiers import NotificationMessage
-from ger.reminders import rebuild_reminders_for_event
+from ger.reminders import rebuild_reminders_for_event, reconcile_end_only_reminders
 from ger.sources import create_source
 from ger.time_utils import utc_now
 
@@ -55,6 +55,7 @@ async def run_sync(
     muted_unwatched, restored_events = db.reconcile_watched_games(config.watched_games)
     for ev in restored_events:
         rebuild_reminders_for_event(db, config, ev, now=now or utc_now())
+    reconcile_end_only_reminders(db, config, now=started_at)
     restored_watched = len(restored_events)
     if muted_unwatched or restored_watched:
         logger.info(

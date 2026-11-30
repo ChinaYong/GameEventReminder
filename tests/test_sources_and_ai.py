@@ -1,4 +1,4 @@
-"""Tests for gameg.site YAML parsing, Tavily/Exa + OpenAI-compat, Gemini native search, and RSS."""
+"""Tests for structured sources, external search, native LLM search, and RSS."""
 
 from __future__ import annotations
 
@@ -284,6 +284,130 @@ async def test_ai_collector_with_gemini_native_google_search_two_pass() -> None:
     assert len(events) == 1
     assert events[0].title == "潮汐试炼"
     assert events[0].url == "https://mc.kurogames.com/news/99"
+
+
+@pytest.mark.asyncio
+async def test_deepseek_native_search_runs_both_queries_for_each_watched_game() -> None:
+    games = ["原神", "崩坏：星穹铁道", "绝区零"]
+    search_terms = ["最新活动", "最新兑换码"]
+    queries = [f"{game} 国服 {term}" for game in games for term in search_terms]
+    search_calls: list[str] = []
+    extraction_calls: list[str] = []
+    search_url = "https://game.example.com/announcement"
+    citation_url = "https://game.example.com/official-schedule"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://api.deepseek.com/chat/completions"
+        assert request.headers["Authorization"] == "Bearer mock-deepseek-key"
+        body = json.loads(request.content)
+        assert body["model"] == "deepseek-flash"
+        prompt = body["messages"][-1]["content"]
+
+        if "tools" in body:
+            assert body["tools"] == [{"type": "deepseek_web_search"}]
+            assert "response_format" not in body
+            query = queries[len(search_calls)]
+            assert f"搜索词：{query}\n" in prompt
+            search_calls.append(query)
+            message = {
+                "content": f"检索资料 {query}",
+                "annotations": [
+                    {"type": "url_citation", "url_citation": {"url": citation_url}}
+                ],
+                "server_tool_calls": [
+                    {"calls": [{
+                        "type": "deepseek_web_search",
+                        "status": "completed",
+                        "sources": [{
+                            "url": search_url,
+                            "title": "公告",
+                            "snippet": "公告中的活动日期",
+                        }],
+                    }]}
+                ],
+            }
+        else:
+            game = games[len(extraction_calls)]
+            assert body["response_format"] == {"type": "json_object"}
+            assert f"目标游戏：{game}" in prompt
+            for term in search_terms:
+                assert f"检索资料 {game} 国服 {term}" in prompt
+            assert "公告中的活动日期" in prompt
+            assert prompt.count(search_url) == 1
+            assert prompt.count(citation_url) == 1
+            extraction_calls.append(game)
+            message = {
+                "content": json.dumps({
+                    "events": [{
+                        "title": f"{game}冬季活动",
+                        "event_type": "ingame_event",
+                        "end_time": "2099-01-09T03:59:00+08:00",
+                        "url": search_url,
+                    }]
+                })
+            }
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    cfg = AppConfig(
+        watched_games=games,
+        llm_providers=[
+            LLMProviderConfig(
+                id="deepseek",
+                type="openai_compat",
+                model="deepseek-flash",
+                api_key="mock-deepseek-key",
+                use_deepseek_search=True,
+            )
+        ],
+    )
+    source = AICollectorSource(
+        SourceConfig(
+            id="native-search",
+            type="ai_collector",
+            options={
+                "llm_provider": "deepseek",
+                "search_queries": [f"{{game}} {{region}} {term}" for term in search_terms],
+            },
+        ),
+        cfg,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        events = await source.fetch(client)
+
+    assert search_calls == queries
+    assert extraction_calls == games
+    assert [event.game for event in events] == games
+    assert all(event.url == search_url and not event.is_structured_source for event in events)
+
+
+@pytest.mark.asyncio
+async def test_deepseek_native_search_reports_failure_when_no_game_has_search_evidence() -> None:
+    cfg = AppConfig(
+        watched_games=["原神", "绝区零"],
+        llm_providers=[
+            LLMProviderConfig(
+                id="deepseek",
+                type="openai_compat",
+                model="deepseek-flash",
+                api_key="mock-deepseek-key",
+                use_deepseek_search=True,
+            )
+        ],
+    )
+    source = AICollectorSource(
+        SourceConfig(id="native-search", type="ai_collector", options={"llm_provider": "deepseek"}),
+        cfg,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["tools"] == [{"type": "deepseek_web_search"}]
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "A reply without web tool use"}}]}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match="did not complete a web search"):
+            await source.fetch(client)
 
 
 @pytest.mark.asyncio

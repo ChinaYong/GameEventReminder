@@ -9,7 +9,7 @@
   - `gameg_site`：直连社区开源项目 [gameg.site](https://www.gameg.site/) (`Oven2002/game-event-gantt`) 的标准 YAML 排期，零 Token 消耗、精确到分钟。
   - `ical_feed`：零依赖标准 `.ics` (RFC 5545) 订阅源，可直连 `Trrrrw/hoyo_calendar`、`Astrian/ArkBulletinGPT` 及任何社区游戏日历链接。
   - `miyoushe_news`：直连米游社公开静态公告/活动接口（原神/星铁/绝区零/崩坏3 国服），精准提取官方网页活动与前瞻公告。
-  - `ai_collector`：支持 **通用 OpenAI 兼容接口 + Tavily / Exa 联网搜索**（及直抓官方公告 URL），也支持 **Gemini 原生 Google Search 联网搜索**（两阶段检索 + JSON Schema 严格提取）。
+  - `ai_collector` 支持通用 OpenAI 兼容接口搭配 Tavily / Exa、直抓官方公告 URL，以及 Gemini 和 DeepSeek 的原生联网搜索。
   - `rss_ai`：支持官方 RSS/Atom 或 RSSHub 订阅源 + AI 提取活动时间。
 - **标准化 5 类活动范畴（默认国服 `cn`）**：`ingame_event`（游戏内道具活动）、`web_event`（官方网页道具活动，严格排除纯抽奖营销）、`checkin_redeem`（限时签到、福利领取、版本前瞻直播与兑换码）、`banner`（卡池更新）、`version`（大版本更新/维护），支持全局/单源启停及按类别配置提醒偏移量。
 - **三层谨慎防重与自动清理**：Unicode NFKC 标题规范化 + 规则合并 + 灰色地带疑似重复按需触发**联网 AI 审查**（支持别名/简称核实，权威优先级：**人工锁定 > 结构化源 > AI 源**）；已结束活动硬性拦截不入库，默认保留 3 天便于事后核对后自动清理。

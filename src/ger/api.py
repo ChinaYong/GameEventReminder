@@ -31,7 +31,7 @@ from ger.models import (
     SyncReport,
 )
 from ger.notifiers import NotificationMessage
-from ger.reminders import rebuild_reminders_for_event
+from ger.reminders import rebuild_reminders_for_event, reconcile_end_only_reminders
 from ger.scheduler import BackgroundScheduler
 from ger.sync import run_sync
 from ger.time_utils import parse_iso_datetime, utc_now
@@ -90,6 +90,7 @@ def create_app(
         _, restored = database.reconcile_watched_games(config.watched_games)
         for ev in restored:
             rebuild_reminders_for_event(database, config, ev)
+        reconcile_end_only_reminders(database, config)
         if enable_scheduler:
             scheduler = BackgroundScheduler(
                 config=config,

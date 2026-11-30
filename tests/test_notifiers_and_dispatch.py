@@ -15,6 +15,82 @@ from ger.models import ReminderStatus
 from ger.reminders import rebuild_reminders_for_event
 
 
+@pytest.mark.parametrize(
+    ("game", "title", "end_only"),
+    [
+        ("崩坏：星穹铁道", "虚构叙事", True),
+        ("崩坏：星穹铁道", "「虚构叙事 • 虚事成理」", True),
+        ("崩坏：星穹铁道", "【虚构叙事】：虚事成理", True),
+        ("崩坏：星穹铁道", "虚构叙事 - 虚事成理", True),
+        ("崩坏：星穹铁道", "忘却之庭・混沌回忆·漆黑残响", True),
+        ("崩坏：星穹铁道", "虚构叙事攻略", False),
+        ("原神", "虚构叙事·虚事成理", False),
+    ],
+)
+def test_end_only_list_matches_game_and_title_boundary(tmp_path, game, title, end_only) -> None:
+    cfg = AppConfig(
+        end_only_events={"崩坏：星穹铁道": ["虚构叙事", "忘却之庭·混沌回忆"]},
+        reminders=ReminderRuleConfig(start_offsets=["-24h"], end_offsets=["-2h"]),
+    )
+    db = Database(tmp_path / "end-only.db")
+    now = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+    event = db.create_manual_event(
+        game=game,
+        title=title,
+        start_time=now + timedelta(days=2),
+        end_time=now + timedelta(days=5),
+    )
+
+    rebuild_reminders_for_event(db, cfg, event, now=now)
+
+    expected = {"end:-2h"}
+    if not end_only:
+        expected.add("start:-24h")
+    assert {r.rule_key for r in db.list_reminders_for_event(event.id)} == expected
+
+
+@pytest.mark.parametrize("mode", ["digest", "realtime"])
+@pytest.mark.asyncio
+async def test_dispatch_applies_end_only_list_changes_to_existing_reminders(tmp_path, mode) -> None:
+    cfg = AppConfig(
+        notifications=NotificationConfig(enabled=False, mode=mode),
+        reminders=ReminderRuleConfig(start_offsets=["-48h", "-24h", "-1h"], end_offsets=["-24h"]),
+    )
+    db = Database(tmp_path / "end-only-changes.db")
+    now = datetime(2026, 11, 29, 4, 15, tzinfo=timezone.utc)
+    event = db.create_manual_event(
+        game="崩坏：星穹铁道",
+        title="「虚构叙事·虚事成理」",
+        start_time=now + timedelta(hours=23),
+        end_time=now + timedelta(days=5),
+    )
+    rebuild_reminders_for_event(db, cfg, event, now=now - timedelta(hours=2))
+    original = {r.rule_key: r for r in db.list_reminders_for_event(event.id)}
+    db.mark_reminder_status(original["start:-48h"].id, ReminderStatus.SENT, sent_at=now)
+    if mode == "digest":
+        enqueue_due_reminders(db, cfg, now=now)
+        assert db.list_queued_reminders()[0][0].rule_key == "start:-24h"
+
+    cfg_end_only = cfg.model_copy(update={"end_only_events": {event.game: ["虚构叙事"]}})
+    await dispatch_due_reminders(db, cfg_end_only, now=now)
+    remaining = {r.rule_key: r for r in db.list_reminders_for_event(event.id)}
+    assert set(remaining) == {"start:-48h", "end:-24h"}
+    assert remaining["start:-48h"].status == ReminderStatus.SENT
+    assert remaining["end:-24h"] == original["end:-24h"]
+    assert db.list_queued_reminders() == []
+
+    db = Database(db.db_path)
+    await dispatch_due_reminders(db, cfg, now=now)
+    restored = {r.rule_key: r for r in db.list_reminders_for_event(event.id)}
+    assert set(restored) == set(original)
+    assert restored["start:-48h"].status == ReminderStatus.SENT
+    assert restored["start:-1h"].status == ReminderStatus.PENDING
+    assert restored["start:-24h"].status == (
+        ReminderStatus.QUEUED if mode == "digest" else ReminderStatus.PENDING
+    )
+    assert restored["end:-24h"] == original["end:-24h"]
+
+
 @pytest.mark.asyncio
 async def test_dispatch_sends_ntfy_and_bark_json(tmp_path) -> None:
     sent_requests: list[tuple[str, dict]] = []

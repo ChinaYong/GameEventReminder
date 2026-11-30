@@ -7,7 +7,7 @@ import re
 import sqlite3
 import unicodedata
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -122,6 +122,11 @@ CREATE TABLE IF NOT EXISTS reminders (
 );
 
 CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, trigger_at);
+
+CREATE TABLE IF NOT EXISTS reminder_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    end_only_events TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS sync_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -502,6 +507,7 @@ class Database:
         needs_review: bool | None = None,
         include_past: bool = False,
         limit: int = 100,
+        connection: sqlite3.Connection | None = None,
     ) -> list[EventRecord]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -531,7 +537,7 @@ class Database:
             LIMIT ?
         """
         params.append(limit)
-        with self.connect() as conn:
+        with self.connect() if connection is None else nullcontext(connection) as conn:
             rows = conn.execute(sql, params).fetchall()
             return [_row_to_event(r) for r in rows]
 

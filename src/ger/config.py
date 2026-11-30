@@ -131,6 +131,7 @@ class LLMProviderConfig(BaseModel):
     timeout_seconds: float = 90.0
     temperature: float = 0.1
     use_google_search: bool = False  # Gemini native Search Grounding
+    use_deepseek_search: bool = False  # DeepSeek Chat Completions web tool
 
 
 class SearchProviderConfig(BaseModel):
@@ -199,6 +200,7 @@ class AppConfig(BaseModel):
     reminders: ReminderRuleConfig = Field(default_factory=ReminderRuleConfig)
     type_reminders: dict[str, ReminderRuleConfig] = Field(default_factory=_default_type_reminders)
     game_reminders: dict[str, ReminderRuleConfig] = Field(default_factory=dict)
+    end_only_events: dict[str, list[str]] = Field(default_factory=dict)
     llm_providers: list[LLMProviderConfig] = Field(default_factory=list)
     search_providers: list[SearchProviderConfig] = Field(default_factory=list)
     notifiers: list[NotifierConfig] = Field(default_factory=list)
@@ -219,6 +221,7 @@ class AppConfig(BaseModel):
             "reminders",
             "type_reminders",
             "game_reminders",
+            "end_only_events",
             "enabled_event_types",
             "llm_providers",
             "search_providers",
@@ -248,6 +251,17 @@ class AppConfig(BaseModel):
         if not self.watched_games:
             return True
         return canonical_game.strip() in self.watched_games
+
+    @field_validator("end_only_events")
+    @classmethod
+    def _clean_end_only_events(cls, values: dict[str, list[str]]) -> dict[str, list[str]]:
+        cleaned: dict[str, list[str]] = {}
+        for game, titles in values.items():
+            game_name = game.strip()
+            names = [title.strip() for title in titles if title.strip()]
+            if game_name and names:
+                cleaned.setdefault(game_name, []).extend(names)
+        return {game: list(dict.fromkeys(names)) for game, names in cleaned.items()}
 
     @field_validator("enabled_event_types")
     @classmethod

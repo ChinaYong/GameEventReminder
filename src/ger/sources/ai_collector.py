@@ -1,4 +1,4 @@
-"""AI-powered web-search & URL collector source (supports Tavily/Exa + OpenAI-compat & Gemini native search)."""
+"""Collect game events with external search, direct URLs, or native LLM search."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ def _convert_extracted_items(
 
 @register_source("ai_collector")
 class AICollectorSource(BaseSource):
-    """Collects game events via web search (Tavily/Exa or Gemini Google Search) + LLM structuring."""
+    """Collects game events through search and LLM extraction."""
 
     async def _fetch_single_game(
         self,
@@ -135,7 +135,7 @@ class AICollectorSource(BaseSource):
             existing_events, game=game, tz_name=tz_name
         )
 
-        # Mode A: Native search grounding (e.g., Gemini with use_google_search=True)
+        # Mode A: Native search grounding (Gemini or DeepSeek)
         if llm_client.supports_native_search and not search_provider_ids and not urls:
             batch = await llm_client.search_and_extract_events(
                 client,
@@ -161,7 +161,7 @@ class AICollectorSource(BaseSource):
             raise ValueError(
                 f"ai_collector source '{self.source_id}': web search is required. "
                 "Configure 'search_providers' (e.g. tavily/exa), direct 'urls', "
-                "or use a Gemini LLM provider with 'use_google_search: true'."
+                "or enable native search on the LLM provider."
             )
 
         dedup_results: dict[str, SearchResult] = {}
@@ -267,6 +267,7 @@ class AICollectorSource(BaseSource):
         extra_instructions = str(opts.get("extra_instructions") or "").strip()
 
         all_events: list[RawEvent] = []
+        failures: list[Exception] = []
         for game in target_games:
             try:
                 evs = await self._fetch_single_game(
@@ -286,5 +287,11 @@ class AICollectorSource(BaseSource):
             except Exception as exc:
                 if len(target_games) == 1:
                     raise
+                failures.append(exc)
                 logger.warning("ai_collector '%s' failed for game '%s': %s", self.source_id, game, exc)
+        if len(failures) == len(target_games):
+            last_error = failures[-1]
+            raise RuntimeError(
+                f"ai_collector '{self.source_id}' failed for all target games: {last_error}"
+            ) from last_error
         return all_events

@@ -11,7 +11,7 @@ from ger.config import AppConfig
 from ger.db import Database
 from ger.models import DispatchReport, EventRecord, ReminderRecord, ReminderStatus
 from ger.notifiers import BaseNotifier, NotificationMessage, create_notifier
-from ger.reminders import rebuild_reminders_for_event
+from ger.reminders import rebuild_reminders_for_event, reconcile_end_only_reminders
 from ger.time_utils import format_local, get_zone, utc_now
 
 logger = logging.getLogger(__name__)
@@ -174,6 +174,7 @@ def enqueue_due_reminders(
     _, restored = db.reconcile_watched_games(config.watched_games)
     for ev in restored:
         rebuild_reminders_for_event(db, config, ev, now=current)
+    reconcile_end_only_reminders(db, config, now=current)
 
     due_items = db.list_due_reminders(current)
     queued = 0
@@ -328,6 +329,7 @@ async def dispatch_due_reminders(
     _, restored = db.reconcile_watched_games(config.watched_games)
     for ev in restored:
         rebuild_reminders_for_event(db, config, ev, now=current)
+    reconcile_end_only_reminders(db, config, now=current)
 
     due_items = db.list_due_reminders(current)
     report = DispatchReport(
