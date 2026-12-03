@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from ger.llm import create_llm_client
+from ger.llm import BaseLLMClient, create_llm_client
 from ger.models import EventRecord, RawEvent, normalize_event_type
 from ger.sources.ai_collector import _convert_extracted_items
 from ger.sources.base import (
@@ -84,7 +84,7 @@ class MiYouSheNewsSource(BaseSource):
         exclude_keywords: list[str],
         include_types: set[str] | None,
         extra_instructions: str,
-        llm_client,
+        llm_client: BaseLLMClient,
         existing_events: list[EventRecord] | None,
     ) -> list[RawEvent]:
         headers = {
@@ -139,11 +139,13 @@ class MiYouSheNewsSource(BaseSource):
             extra_instructions=extra_instructions,
             existing_events_text=existing_events_text,
         )
-        return _convert_extracted_items(
+        return await _convert_extracted_items(
             batch.events,
-            source_id=self.source_id,
+            client=client,
+            llm_client=llm_client,
+            source=self,
             game=game,
-            default_tz=tz_name,
+            region="cn",
             include_types=include_types,
         )
 

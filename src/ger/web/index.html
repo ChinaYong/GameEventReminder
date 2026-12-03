@@ -268,6 +268,25 @@
       outline: none;
     }
     .field input:focus, .field select:focus, .field textarea:focus { border-color: var(--primary); }
+    .field-hint { margin: 4px 0 8px; font-size: 12px; color: var(--muted); }
+    .settings-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .settings-heading h3 { margin: 0; font-size: 14px; }
+    #blacklistRules { display: grid; gap: 8px; }
+    .blacklist-rule {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+      align-items: center;
+      gap: 6px;
+    }
+    @media (max-width: 420px) {
+      .blacklist-rule { grid-template-columns: minmax(0, 1fr) auto; }
+      .blacklist-rule input[name="blacklistGame"] { grid-column: 1 / -1; }
+    }
     .modal-actions {
       display: flex;
       justify-content: flex-end;
@@ -323,6 +342,7 @@
         <button class="btn" id="btnDispatch" onclick="triggerDispatch()">立即汇总推送</button>
         <button class="btn" onclick="triggerTestNotify()">测试通知</button>
         <button class="btn" onclick="triggerCleanup()">清理过期</button>
+        <button class="btn" id="btnMonitoringSettings" onclick="openMonitoringSettings()">监测设置</button>
         <a class="btn" href="/docs" target="_blank" rel="noopener">API 文档</a>
         <button class="btn" id="btnLogout" style="display:none" onclick="logout()">退出认证</button>
       </div>
@@ -386,6 +406,43 @@
       <div class="empty">正在加载活动数据...</div>
     </main>
   </div>
+
+  <div class="modal-backdrop" id="monitoringModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="monitoringTitle">
+      <h2 id="monitoringTitle">监测设置</h2>
+      <form onsubmit="saveMonitoringSettings(event)">
+        <div class="form-grid">
+          <div class="field">
+            <label for="watchedGames">监测游戏</label>
+            <textarea id="watchedGames" rows="4" aria-describedby="watchedGamesHint"></textarea>
+            <p class="field-hint" id="watchedGamesHint">每行填写一个游戏规范名称，留空时按各数据源的配置采集。</p>
+          </div>
+          <div class="field">
+            <div class="settings-heading">
+              <h3 id="blacklistHeading">活动黑名单</h3>
+              <button type="button" class="btn btn-sm" onclick="addBlacklistRule()">添加关键词</button>
+            </div>
+            <p class="field-hint">同一游戏的自动活动标题包含关键词时，跳过新收录并停止已有活动的提醒。</p>
+            <div id="blacklistRules" role="group" aria-labelledby="blacklistHeading"></div>
+            <datalist id="monitoringGameOptions"></datalist>
+          </div>
+        </div>
+        <div class="error-text" id="monitoringError" role="status"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn" onclick="closeModal('monitoringModal')">取消</button>
+          <button type="submit" class="btn btn-primary" id="btnSaveMonitoring">保存并生效</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <template id="blacklistRuleTemplate">
+    <div class="blacklist-rule">
+      <input type="text" name="blacklistGame" list="monitoringGameOptions" placeholder="游戏名称" aria-label="黑名单游戏" />
+      <input type="text" name="blacklistKeyword" placeholder="标题关键词" aria-label="标题关键词" />
+      <button type="button" class="btn btn-sm" onclick="this.closest('.blacklist-rule').remove()">移除</button>
+    </div>
+  </template>
 
   <!-- Auth Modal -->
   <div class="modal-backdrop" id="authModal">
@@ -769,6 +826,7 @@
                 ${ev.status !== "active" ? `<span class="badge b-status">${STATUS_LABELS[ev.status] || ev.status}</span>` : ""}
                 ${ev.manual_locked ? '<span class="badge b-locked" title="已锁定，不会被自动同步覆盖">已锁定</span>' : ""}
                 ${ev.needs_review ? '<span class="badge b-review">待核对</span>' : ""}
+                ${ev.blacklisted ? '<span class="badge b-status" title="标题命中黑名单，已停发提醒">黑名单</span>' : ""}
               </div>
               <div class="countdown ${cd.cls}">${escapeHtml(cd.text)}</div>
             </div>
@@ -978,6 +1036,82 @@
         document.getElementById("queuePreview").textContent = "当前待发送队列为空。";
       } else {
         document.getElementById("queuePreview").textContent = `${data.preview_title}\n\n${data.preview_body}`;
+      }
+    }
+
+    function addBlacklistRule(game = "", keyword = "", focus = true) {
+      const row = document.getElementById("blacklistRuleTemplate").content.firstElementChild.cloneNode(true);
+      const gameInput = row.querySelector('[name="blacklistGame"]');
+      gameInput.value = game;
+      row.querySelector('[name="blacklistKeyword"]').value = keyword;
+      document.getElementById("blacklistRules").append(row);
+      if (focus) gameInput.focus();
+    }
+
+    async function openMonitoringSettings() {
+      const btn = document.getElementById("btnMonitoringSettings");
+      btn.disabled = true;
+      try {
+        const settings = await apiFetch("/settings/monitoring", { cache: "no-store" });
+        document.getElementById("watchedGames").value = settings.watched_games.join("\n");
+        const games = new Set([
+          ...settings.watched_games,
+          ...Object.keys(settings.event_blacklist),
+          ...allEvents.map((event) => event.game),
+        ]);
+        document.getElementById("monitoringGameOptions").replaceChildren(
+          ...Array.from(games, (game) => {
+            const option = document.createElement("option");
+            option.value = game;
+            return option;
+          })
+        );
+        document.getElementById("blacklistRules").replaceChildren();
+        for (const [game, keywords] of Object.entries(settings.event_blacklist)) {
+          for (const keyword of keywords) addBlacklistRule(game, keyword, false);
+        }
+        document.getElementById("monitoringError").textContent = "";
+        openModal("monitoringModal");
+        document.getElementById("watchedGames").focus();
+      } catch (err) {
+        showToast("加载监测设置失败：" + err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function saveMonitoringSettings(e) {
+      e.preventDefault();
+      const error = document.getElementById("monitoringError");
+      error.textContent = "";
+      const watchedGames = document.getElementById("watchedGames").value
+        .split("\n").map((game) => game.trim()).filter(Boolean);
+      const blacklist = Object.create(null);
+      for (const row of document.querySelectorAll("#blacklistRules .blacklist-rule")) {
+        const game = row.querySelector('[name="blacklistGame"]').value.trim();
+        const keyword = row.querySelector('[name="blacklistKeyword"]').value.trim();
+        if (!game && !keyword) continue;
+        if (!game || !keyword) {
+          error.textContent = "请为每条黑名单规则同时填写游戏和关键词。";
+          return;
+        }
+        (blacklist[game] ||= []).push(keyword);
+      }
+
+      const btn = document.getElementById("btnSaveMonitoring");
+      btn.disabled = true;
+      try {
+        await apiFetch("/settings/monitoring", {
+          method: "PUT",
+          body: JSON.stringify({ watched_games: watchedGames, event_blacklist: blacklist }),
+        });
+        closeModal("monitoringModal");
+        showToast("监测设置已生效", "success");
+        await Promise.all([loadEvents(), loadQueueStatus()]);
+      } catch (err) {
+        error.textContent = "保存失败：" + err.message;
+      } finally {
+        btn.disabled = false;
       }
     }
 

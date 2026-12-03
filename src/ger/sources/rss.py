@@ -152,10 +152,12 @@ class RssAiSource(BaseSource):
             extra_instructions=extra_instructions,
             existing_events_text=existing_events_text,
         )
-        return _convert_extracted_items(
+        return await _convert_extracted_items(
             batch.events,
-            source_id=self.source_id,
+            client=client,
+            llm_client=llm_client,
+            source=self,
             game=game,
-            default_tz=tz_name,
+            region=region,
             include_types=include_types,
         )

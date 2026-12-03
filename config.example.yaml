@@ -45,7 +45,7 @@ scheduler:
   sync_cron: "0 8 * * *"
   # 守护进程模式下，每多少秒扫描一次 SQLite 将到期节点放入待发送队列
   dispatch_interval_seconds: 60
-  # 当同步出现失败或 AI 提取出 needs_review 事件时，推送一条低优先级摘要通知（同样受 notifications.enabled 控制）
+  # 当数据源同步失败时，推送一条低优先级摘要通知（受 notifications.enabled 控制）
   notify_on_sync_issues: true
 
 api:
@@ -93,6 +93,13 @@ end_only_events: {}
   #   - "混沌回忆"
   #   - "忘却之庭·混沌回忆"
   #   - "末日幻影"
+
+# 按游戏用标题子串排除自动采集，存量命中活动保留显示并停发提醒
+event_blacklist: {}
+  # "崩坏：星穹铁道":
+  #   - "重返群星之旅"
+  #   - "货币战争"
+  #   - "无名勋礼"
 
 # 通知通道配置（可同时启用多个）
 notifiers:

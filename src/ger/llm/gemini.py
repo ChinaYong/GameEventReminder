@@ -10,10 +10,7 @@ from ger.llm.base import (
     GEMINI_RESPONSE_SCHEMA,
     BaseLLMClient,
     ExtractedEventBatch,
-    build_extraction_system_prompt,
-    build_extraction_user_prompt,
     format_region_label,
-    parse_extracted_batch,
     register_llm_client,
 )
 
@@ -68,37 +65,24 @@ class GeminiLLMClient(BaseLLMClient):
                 lines.append(f"- {title}: {uri}" if title else f"- {uri}")
         return lines
 
-    async def extract_events_from_context(
+    async def complete_json(
         self,
         client: httpx.AsyncClient,
         *,
-        game: str,
-        context_text: str,
-        timezone_name: str,
-        current_local_iso: str,
-        region: str = "cn",
-        include_types: list[str] | None = None,
-        extra_instructions: str = "",
-        existing_events_text: str = "",
-    ) -> ExtractedEventBatch:
-        system_text = build_extraction_system_prompt(
-            timezone_name, current_local_iso, region=region
-        )
-        user_text = build_extraction_user_prompt(
-            game=game,
-            context_text=context_text,
-            include_types=include_types,
-            extra_instructions=extra_instructions,
-            existing_events_text=existing_events_text,
-        )
+        system_prompt: str,
+        user_prompt: str,
+        event_schema: bool = False,
+    ) -> str:
+        generation_config: dict[str, Any] = {
+            "temperature": self.config.temperature,
+            "responseMimeType": "application/json",
+        }
+        if event_schema:
+            generation_config["responseSchema"] = GEMINI_RESPONSE_SCHEMA
         payload = {
-            "systemInstruction": {"parts": [{"text": system_text}]},
-            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-            "generationConfig": {
-                "temperature": self.config.temperature,
-                "responseMimeType": "application/json",
-                "responseSchema": GEMINI_RESPONSE_SCHEMA,
-            },
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": generation_config,
         }
         resp = await client.post(
             self._endpoint(),
@@ -107,8 +91,27 @@ class GeminiLLMClient(BaseLLMClient):
             timeout=self.config.timeout_seconds,
         )
         resp.raise_for_status()
-        text = self._extract_candidate_text(resp.json())
-        return parse_extracted_batch(text)
+        return self._extract_candidate_text(resp.json())
+
+    async def search_web(self, client: httpx.AsyncClient, *, prompt: str) -> str:
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "tools": [{"google_search": {}}],
+            "generationConfig": {"temperature": 0.1},
+        }
+        resp = await client.post(
+            self._endpoint(),
+            json=payload,
+            headers=self._headers(),
+            timeout=self.config.timeout_seconds,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = self._extract_candidate_text(data)
+        citations = self._extract_grounding_sources(data)
+        if citations:
+            text += "\n\n[Google Search 引用来源]\n" + "\n".join(citations)
+        return text
 
     async def search_and_extract_events(
         self,
@@ -143,29 +146,10 @@ class GeminiLLMClient(BaseLLMClient):
             f"{type_hint}\n"
             f"{extra_instructions}\n"
             "请详细列出每个活动的名称、类型、确切开始时间与结束时间（注明时区）、简要说明以及来源网址。"
+            "若开始时间写作某版本更新后，保留该原文、公告中的版本号和活动截止时间。"
         )
 
-        # Pass 1: Search Grounding
-        pass1_payload = {
-            "contents": [{"role": "user", "parts": [{"text": research_prompt}]}],
-            "tools": [{"google_search": {}}],
-            "generationConfig": {"temperature": 0.1},
-        }
-        resp1 = await client.post(
-            self._endpoint(),
-            json=pass1_payload,
-            headers=self._headers(),
-            timeout=self.config.timeout_seconds,
-        )
-        resp1.raise_for_status()
-        data1 = resp1.json()
-        grounded_text = self._extract_candidate_text(data1)
-        citations = self._extract_grounding_sources(data1)
-
-        if citations:
-            grounded_text = f"{grounded_text}\n\n[Google Search 引用来源]\n" + "\n".join(citations)
-
-        # Pass 2: Strict Structured Extraction
+        grounded_text = await self.search_web(client, prompt=research_prompt)
         return await self.extract_events_from_context(
             client,
             game=game,

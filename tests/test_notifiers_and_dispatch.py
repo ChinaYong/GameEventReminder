@@ -149,7 +149,9 @@ async def test_dispatch_sends_ntfy_and_bark_json(tmp_path) -> None:
     assert bark_url == "https://bark.example.com/push"
     assert bark_body["device_key"] == "dev-abc"
     assert bark_body["sound"] == "bell"
-    assert bark_body["url"] == "https://ys.mihoyo.com/"
+    assert bark_body["title"] == ntfy_body["title"]
+    assert bark_body["body"] == ntfy_body["message"]
+    assert "url" not in bark_body
 
     # Running dispatch again should find zero due pending reminders
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:

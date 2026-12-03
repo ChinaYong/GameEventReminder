@@ -13,7 +13,7 @@ from ger.dedup import review_gray_zone_duplicate
 from ger.dispatcher import build_enabled_notifiers, send_notification_to_all
 from ger.models import RawEvent, SyncReport, SyncSourceSummary, normalize_event_type
 from ger.notifiers import NotificationMessage
-from ger.reminders import rebuild_reminders_for_event, reconcile_end_only_reminders
+from ger.reminders import rebuild_reminders_for_event, reconcile_monitoring
 from ger.sources import create_source
 from ger.time_utils import utc_now
 
@@ -30,6 +30,10 @@ def _is_expired_event(raw: RawEvent, config: AppConfig, current: datetime) -> bo
         grace = timedelta(minutes=config.get_reminder_rule(raw.game).grace_period_minutes)
         return raw.start_time < current - grace
     return True
+
+
+def _is_monitored(raw: RawEvent, config: AppConfig) -> bool:
+    return config.is_game_watched(raw.game) and not config.is_title_blacklisted(raw.game, raw.title)
 
 
 async def run_sync(
@@ -52,11 +56,7 @@ async def run_sync(
 
     summaries: list[SyncSourceSummary] = []
     cleaned_events = 0
-    muted_unwatched, restored_events = db.reconcile_watched_games(config.watched_games)
-    for ev in restored_events:
-        rebuild_reminders_for_event(db, config, ev, now=now or utc_now())
-    reconcile_end_only_reminders(db, config, now=started_at)
-    restored_watched = len(restored_events)
+    muted_unwatched, restored_watched = reconcile_monitoring(db, config, now=started_at)
     if muted_unwatched or restored_watched:
         logger.info(
             "Reconciled watched_games: muted=%d restored=%d",
@@ -71,13 +71,14 @@ async def run_sync(
         for src_cfg in target_configs:
             summary = SyncSourceSummary(source_id=src_cfg.id, ok=True)
             try:
+                config.apply_monitoring_settings(db.get_monitoring_settings())
                 source = create_source(src_cfg, config)
                 existing_events = db.list_events(include_past=False, limit=500)
                 raw_events = await source.fetch(http_client, existing_events=existing_events)
                 summary.fetched = len(raw_events)
                 for raw in raw_events:
                     ref_now = now or utc_now()
-                    if not config.is_game_watched(raw.game):
+                    if not _is_monitored(raw, config):
                         summary.skipped_filtered += 1
                         continue
                     norm_type = normalize_event_type(raw.event_type)
@@ -102,11 +103,20 @@ async def run_sync(
                             if verdict and verdict.is_duplicate and verdict.matched_event_id:
                                 forced_dup_id = verdict.matched_event_id
 
-                    event, action = db.upsert_from_source(
-                        raw,
-                        forced_duplicate_id=forced_dup_id,
-                        auto_merge_similarity=config.dedup.auto_merge_similarity,
-                    )
+                    with db.connect() as conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        config.apply_monitoring_settings(db.get_monitoring_settings(connection=conn))
+                        if not _is_monitored(raw, config):
+                            summary.skipped_filtered += 1
+                            continue
+                        event, action = db.upsert_from_source(
+                            raw,
+                            forced_duplicate_id=forced_dup_id,
+                            auto_merge_similarity=config.dedup.auto_merge_similarity,
+                            connection=conn,
+                        )
+                        if action in ("inserted", "updated"):
+                            rebuild_reminders_for_event(db, config, event, now=ref_now, connection=conn)
                     if action == "inserted":
                         summary.inserted += 1
                     elif action == "updated":
@@ -115,10 +125,8 @@ async def run_sync(
                         summary.deduped += 1
                     elif action == "skipped_locked":
                         summary.skipped_locked += 1
-                    if raw.needs_review and action in ("inserted", "updated"):
+                    if event.needs_review and action in ("inserted", "updated"):
                         summary.needs_review += 1
-                    if action in ("inserted", "updated"):
-                        rebuild_reminders_for_event(db, config, event, now=ref_now)
             except Exception as exc:
                 logger.exception("Source '%s' sync failed", src_cfg.id)
                 summary.ok = False
@@ -155,13 +163,8 @@ async def run_sync(
             and build_enabled_notifiers(config)
         ):
             failed_sources = [s for s in summaries if not s.ok]
-            review_count = sum(s.needs_review for s in summaries)
-            if failed_sources or review_count > 0:
-                lines = []
-                for s in failed_sources:
-                    lines.append(f"同步失败 [{s.source_id}]: {s.error}")
-                if review_count > 0:
-                    lines.append(f"新增/更新 {review_count} 条待人工核对事件（needs_review=true），请通过 CLI 或 API 检查。")
+            if failed_sources:
+                lines = [f"同步失败 [{s.source_id}]: {s.error}" for s in failed_sources]
                 msg = NotificationMessage(
                     title="[GER] 每日活动同步需要注意",
                     body="\n".join(lines),

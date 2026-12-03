@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from contextlib import asynccontextmanager
@@ -14,12 +15,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 from ger import __version__
-from ger.config import AppConfig
+from ger.config import AppConfig, MonitoringSettings
 from ger.db import Database
 from ger.dispatcher import (
     dispatch_due_reminders,
     enqueue_due_reminders,
-    flush_digest_queue,
     format_digest_message,
     send_notification_to_all,
 )
@@ -31,7 +31,7 @@ from ger.models import (
     SyncReport,
 )
 from ger.notifiers import NotificationMessage
-from ger.reminders import rebuild_reminders_for_event, reconcile_end_only_reminders
+from ger.reminders import rebuild_reminders_for_event, reconcile_monitoring
 from ger.scheduler import BackgroundScheduler
 from ger.sync import run_sync
 from ger.time_utils import parse_iso_datetime, utc_now
@@ -83,24 +83,22 @@ def create_app(
 ) -> FastAPI:
     database = db or Database(config.db_path)
     scheduler: BackgroundScheduler | None = None
+    dispatch_lock = asyncio.Lock()
+
+    async def dispatch(*, flush_digest: bool) -> DispatchReport:
+        async with dispatch_lock:
+            return await dispatch_due_reminders(database, config, flush_digest=flush_digest)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         nonlocal scheduler
-        _, restored = database.reconcile_watched_games(config.watched_games)
-        for ev in restored:
-            rebuild_reminders_for_event(database, config, ev)
-        reconcile_end_only_reminders(database, config)
+        reconcile_monitoring(database, config)
         if enable_scheduler:
             scheduler = BackgroundScheduler(
                 config=config,
                 sync_callback=lambda: run_sync(database, config),
-                dispatch_callback=lambda: dispatch_due_reminders(
-                    database,
-                    config,
-                    flush_digest=(config.notifications.mode == "realtime"),
-                ),
-                digest_callback=lambda: flush_digest_queue(database, config),
+                dispatch_callback=lambda: dispatch(flush_digest=config.notifications.mode == "realtime"),
+                digest_callback=lambda: dispatch(flush_digest=True),
             )
             scheduler.start()
         try:
@@ -135,6 +133,21 @@ def create_app(
     @app.get("/auth/verify", tags=["system"])
     async def auth_verify(_: None = Depends(verify_auth)) -> dict[str, bool]:
         return {"ok": True, "auth_required": bool(config.api.auth_token.strip())}
+
+    @app.get("/settings/monitoring", response_model=MonitoringSettings, tags=["settings"])
+    async def get_monitoring_settings(_: None = Depends(verify_auth)) -> MonitoringSettings:
+        return database.get_monitoring_settings() or MonitoringSettings(
+            watched_games=config.watched_games,
+            event_blacklist=config.event_blacklist,
+        )
+
+    @app.put("/settings/monitoring", response_model=MonitoringSettings, tags=["settings"])
+    async def update_monitoring_settings(
+        body: MonitoringSettings, _: None = Depends(verify_auth)
+    ) -> MonitoringSettings:
+        async with dispatch_lock:
+            reconcile_monitoring(database, config, settings=body)
+        return body
 
     @app.get("/health", tags=["system"])
     async def health() -> dict[str, Any]:
@@ -288,7 +301,7 @@ def create_app(
         enqueue_only: bool = Query(default=False),
         _: None = Depends(verify_auth),
     ) -> DispatchReport:
-        return await dispatch_due_reminders(database, config, flush_digest=not enqueue_only)
+        return await dispatch(flush_digest=not enqueue_only)
 
     @app.post("/cleanup", tags=["operations"])
     async def trigger_cleanup(

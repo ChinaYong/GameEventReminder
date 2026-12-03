@@ -6,8 +6,8 @@ import logging
 
 import httpx
 
-from ger.llm import ExtractedEventItem, create_llm_client
-from ger.models import EventRecord, RawEvent, normalize_event_type
+from ger.llm import BaseLLMClient, ExtractedEventItem, create_llm_client
+from ger.models import EventRecord, RawEvent, VersionOpening, VersionStart, normalize_event_type
 from ger.search import SearchResult, create_search_provider
 from ger.sources.base import (
     BaseSource,
@@ -15,6 +15,11 @@ from ger.sources.base import (
     extract_text_from_html,
     format_existing_events_for_ai,
     register_source,
+)
+from ger.sources.version_opening import (
+    find_version_opening,
+    normalize_version,
+    version_from_relative_notes,
 )
 from ger.time_utils import get_zone, parse_iso_datetime, utc_now
 
@@ -40,21 +45,28 @@ def _format_context_blocks(
     return "\n---\n".join(blocks)
 
 
-def _convert_extracted_items(
+async def _convert_extracted_items(
     items: list[ExtractedEventItem],
     *,
-    source_id: str,
+    client: httpx.AsyncClient,
+    llm_client: BaseLLMClient,
+    source: BaseSource,
     game: str,
-    default_tz: str,
+    region: str,
     include_types: set[str] | None,
 ) -> list[RawEvent]:
     normalized_include = (
         {normalize_event_type(t) for t in include_types} if include_types else None
     )
+    config = source.app_config
+    default_tz = config.timezone
+    openings: dict[str, VersionOpening | None] = {}
     events: list[RawEvent] = []
     for item in items:
         ev_type = normalize_event_type(item.event_type)
         if normalized_include and ev_type not in normalized_include:
+            continue
+        if config.is_title_blacklisted(game, item.title):
             continue
 
         start_dt = None
@@ -62,7 +74,14 @@ def _convert_extracted_items(
         needs_review = item.needs_review
         notes_parts: list[str] = [item.notes.strip()] if item.notes else []
 
-        if item.start_time:
+        version = None
+        if item.start_after_version is not None:
+            version = normalize_version(item.start_after_version)
+        elif not item.start_time and item.notes:
+            version = version_from_relative_notes(item.notes)
+        relative_start = version is not None or item.start_after_version is not None
+
+        if item.start_time and not relative_start:
             try:
                 start_dt = parse_iso_datetime(item.start_time, default_tz=default_tz)
             except ValueError:
@@ -86,21 +105,44 @@ def _convert_extracted_items(
             date_hint = end_dt.astimezone(get_zone(default_tz)).strftime("%Y-%m")
 
         ext_key = build_stable_event_key(game, ev_type, item.title, start_date_hint=date_hint)
-        events.append(
-            RawEvent(
-                source_id=source_id,
-                external_key=ext_key,
-                game=game,
-                title=item.title.strip(),
-                event_type=ev_type,
-                start_time=start_dt,
-                end_time=end_dt,
-                url=item.url.strip() if item.url else None,
-                notes=" | ".join(notes_parts) if notes_parts else None,
-                needs_review=needs_review,
-                raw_payload=item.model_dump(),
-            )
+        event = RawEvent(
+            source_id=source.source_id,
+            external_key=ext_key,
+            game=game,
+            title=item.title.strip(),
+            event_type=ev_type,
+            start_time=start_dt,
+            end_time=end_dt,
+            url=item.url.strip() if item.url else None,
+            notes=" | ".join(notes_parts) if notes_parts else None,
+            needs_review=needs_review or relative_start,
+            raw_payload=item.model_dump(),
         )
+        if version is not None and end_dt is not None:
+            event.version_start = VersionStart(
+                version=version,
+                region=region,
+                other_notes=event.notes,
+                other_needs_review=needs_review,
+            )
+            if version not in openings:
+                try:
+                    openings[version] = await find_version_opening(
+                        client,
+                        config=config,
+                        llm_client=llm_client,
+                        source_config=source.source_config,
+                        game=game,
+                        region=region,
+                        version=version,
+                    )
+                except Exception as exc:
+                    logger.warning("Opening lookup failed for %s %s %s: %s", game, region, version, exc)
+                    openings[version] = None
+            opening = openings[version]
+            if opening is not None and opening.time < end_dt:
+                event.apply_version_opening(opening)
+        events.append(event)
     return events
 
 
@@ -113,7 +155,7 @@ class AICollectorSource(BaseSource):
         client: httpx.AsyncClient,
         *,
         game: str,
-        llm_client,
+        llm_client: BaseLLMClient,
         region: str,
         query_templates: list[str],
         search_provider_ids: list[str],
@@ -148,11 +190,13 @@ class AICollectorSource(BaseSource):
                 extra_instructions=extra_instructions,
                 existing_events_text=existing_events_text,
             )
-            return _convert_extracted_items(
+            return await _convert_extracted_items(
                 batch.events,
-                source_id=self.source_id,
+                client=client,
+                llm_client=llm_client,
+                source=self,
                 game=game,
-                default_tz=tz_name,
+                region=region,
                 include_types=include_types,
             )
 
@@ -212,11 +256,13 @@ class AICollectorSource(BaseSource):
             extra_instructions=extra_instructions,
             existing_events_text=existing_events_text,
         )
-        return _convert_extracted_items(
+        return await _convert_extracted_items(
             batch.events,
-            source_id=self.source_id,
+            client=client,
+            llm_client=llm_client,
+            source=self,
             game=game,
-            default_tz=tz_name,
+            region=region,
             include_types=include_types,
         )
 

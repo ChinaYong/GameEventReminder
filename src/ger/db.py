@@ -13,6 +13,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterator
 
+from ger.config import MonitoringSettings
 from ger.models import (
     EventRecord,
     EventStatus,
@@ -20,6 +21,7 @@ from ger.models import (
     RawEvent,
     ReminderRecord,
     ReminderStatus,
+    VersionStart,
     normalize_event_type,
 )
 from ger.time_utils import format_utc_iso, parse_iso_datetime, utc_now
@@ -76,6 +78,37 @@ def _times_compatible(
         return False
     return all(d <= max_diff_hours for d in diffs)
 
+
+def _preserve_version_opening(raw: RawEvent, existing: sqlite3.Row) -> RawEvent:
+    reference = raw.version_start
+    if reference is None or raw.end_time is None or raw.game != existing["game"]:
+        return raw
+    if not existing["raw_json"]:
+        return raw
+    try:
+        payload = json.loads(existing["raw_json"])
+        if not isinstance(payload, dict) or not payload.get("version_start"):
+            return raw
+        previous = VersionStart.model_validate(payload["version_start"])
+    except ValueError:
+        return raw
+
+    opening = previous.opening
+    if (
+        previous.version != reference.version
+        or previous.region != reference.region
+        or opening is None
+        or opening.time >= raw.end_time
+        or format_utc_iso(opening.time) != existing["start_time"]
+        or (reference.opening is not None and reference.opening.priority >= opening.priority)
+    ):
+        return raw
+
+    updated = raw.model_copy(deep=True)
+    updated.apply_version_opening(opening)
+    return updated
+
+
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -96,6 +129,7 @@ CREATE TABLE IF NOT EXISTS events (
     needs_review INTEGER NOT NULL DEFAULT 0,
     is_structured INTEGER NOT NULL DEFAULT 0,
     unwatched_muted INTEGER NOT NULL DEFAULT 0,
+    blacklisted INTEGER NOT NULL DEFAULT 0,
     raw_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -128,6 +162,11 @@ CREATE TABLE IF NOT EXISTS reminder_settings (
     end_only_events TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS monitoring_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    settings_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,
@@ -152,6 +191,7 @@ def _row_to_event(row: sqlite3.Row) -> EventRecord:
         status=EventStatus(row["status"]),
         manual_locked=bool(row["manual_locked"]),
         needs_review=bool(row["needs_review"]),
+        blacklisted=bool(row["blacklisted"]),
         created_at=parse_iso_datetime(row["created_at"]),
         updated_at=parse_iso_datetime(row["updated_at"]),
     )
@@ -198,6 +238,7 @@ class Database:
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            conn.execute("BEGIN IMMEDIATE")
             # Idempotent migration for existing databases created before is_structured existed
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
             if "is_structured" not in cols:
@@ -207,6 +248,10 @@ class Database:
             if "unwatched_muted" not in cols:
                 conn.execute(
                     "ALTER TABLE events ADD COLUMN unwatched_muted INTEGER NOT NULL DEFAULT 0"
+                )
+            if "blacklisted" not in cols:
+                conn.execute(
+                    "ALTER TABLE events ADD COLUMN blacklisted INTEGER NOT NULL DEFAULT 0"
                 )
 
     def _find_fuzzy_duplicate(
@@ -258,6 +303,22 @@ class Database:
 
         return best_row
 
+    def _find_existing_version_activity(
+        self, conn: sqlite3.Connection, raw: RawEvent, norm_type: str
+    ) -> sqlite3.Row | None:
+        if raw.version_start is None or raw.end_time is None:
+            return None
+        # Older keys could use an estimated start month rather than the deadline month.
+        rows = conn.execute(
+            """
+            SELECT * FROM events
+            WHERE source_id = ? AND game = ? AND event_type = ? AND title = ? AND end_time = ?
+            LIMIT 2
+            """,
+            (raw.source_id, raw.game, norm_type, raw.title, format_utc_iso(raw.end_time)),
+        ).fetchall()
+        return rows[0] if len(rows) == 1 else None
+
     def find_gray_zone_candidates(
         self,
         raw: RawEvent,
@@ -275,7 +336,7 @@ class Database:
                 "SELECT id FROM events WHERE source_id = ? AND external_key = ?",
                 (raw.source_id, raw.external_key),
             ).fetchone()
-            if exact is not None:
+            if exact is not None or self._find_existing_version_activity(conn, raw, norm_type):
                 return []
 
             if (
@@ -320,6 +381,7 @@ class Database:
         *,
         forced_duplicate_id: int | None = None,
         auto_merge_similarity: float = 0.80,
+        connection: sqlite3.Connection | None = None,
     ) -> tuple[EventRecord, str]:
         """Insert or update an event from an automated source with cross-source/fuzzy deduplication.
 
@@ -329,12 +391,12 @@ class Database:
         """
         now_iso = format_utc_iso(utc_now())
         norm_type = normalize_event_type(raw.event_type)
-        start_iso = format_utc_iso(raw.start_time)
         end_iso = format_utc_iso(raw.end_time)
-        raw_json = json.dumps(raw.raw_payload, ensure_ascii=False) if raw.raw_payload else None
         is_struct_int = 1 if raw.is_structured_source else 0
 
-        with self.connect() as conn:
+        with self.connect() if connection is None else nullcontext(connection) as conn:
+            if connection is None:
+                conn.execute("BEGIN IMMEDIATE")
             existing: sqlite3.Row | None = None
             matched_via_fuzzy = False
 
@@ -352,10 +414,24 @@ class Database:
                 ).fetchone()
 
             if existing is None:
+                existing = self._find_existing_version_activity(conn, raw, norm_type)
+
+            if existing is None:
                 existing = self._find_fuzzy_duplicate(
                     conn, raw, norm_type, auto_merge_similarity=auto_merge_similarity
                 )
                 matched_via_fuzzy = existing is not None
+
+            if existing is not None and not (existing["manual_locked"] or existing["is_structured"]):
+                raw = _preserve_version_opening(raw, existing)
+            start_iso = format_utc_iso(raw.start_time)
+            payload = raw.raw_payload
+            if raw.version_start is not None:
+                payload = {
+                    **(payload or {}),
+                    "version_start": raw.version_start.model_dump(mode="json"),
+                }
+            raw_json = json.dumps(payload, ensure_ascii=False) if payload else None
 
             if existing is None:
                 cur = conn.execute(
@@ -412,6 +488,7 @@ class Database:
 
             # Avoid overwriting a good title with a noisier one when fuzzy-matched within AI sources
             new_title = raw.title if (not matched_via_fuzzy or upgrade_source) else existing["title"]
+            new_notes = raw.notes if raw.version_start is not None else (raw.notes or existing["notes"])
 
             changed = (
                 existing["game"] != raw.game
@@ -420,8 +497,9 @@ class Database:
                 or existing["start_time"] != start_iso
                 or existing["end_time"] != end_iso
                 or existing["url"] != (raw.url or existing["url"])
-                or existing["notes"] != (raw.notes or existing["notes"])
+                or existing["notes"] != new_notes
                 or bool(existing["needs_review"]) != raw.needs_review
+                or (raw.version_start is not None and existing["raw_json"] != raw_json)
                 or upgrade_source
             )
             if not changed:
@@ -444,7 +522,7 @@ class Database:
                     start_iso,
                     end_iso,
                     raw.url or existing["url"],
-                    raw.notes or existing["notes"],
+                    new_notes,
                     1 if raw.needs_review else 0,
                     new_is_struct,
                     raw_json,
@@ -494,8 +572,10 @@ class Database:
             row = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
             return _row_to_event(row)
 
-    def get_event(self, event_id: int) -> EventRecord | None:
-        with self.connect() as conn:
+    def get_event(
+        self, event_id: int, *, connection: sqlite3.Connection | None = None
+    ) -> EventRecord | None:
+        with self.connect() if connection is None else nullcontext(connection) as conn:
             row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
             return _row_to_event(row) if row else None
 
@@ -540,6 +620,19 @@ class Database:
         with self.connect() if connection is None else nullcontext(connection) as conn:
             rows = conn.execute(sql, params).fetchall()
             return [_row_to_event(r) for r in rows]
+
+    def list_blacklist_candidates(
+        self, games: list[str], *, connection: sqlite3.Connection
+    ) -> list[EventRecord]:
+        placeholders = ", ".join("?" for _ in games) or "NULL"
+        rows = connection.execute(
+            f"""
+            SELECT * FROM events
+            WHERE blacklisted = 1 OR (source_id <> 'manual' AND game IN ({placeholders}))
+            """,
+            games,
+        ).fetchall()
+        return [_row_to_event(row) for row in rows]
 
     def update_event(
         self,
@@ -615,6 +708,7 @@ class Database:
                 JOIN events e ON e.id = r.event_id
                 WHERE r.status = 'pending'
                   AND e.status = 'active'
+                  AND e.blacklisted = 0
                   AND r.trigger_at <= ?
                 ORDER BY r.trigger_at ASC
                 """,
@@ -636,6 +730,7 @@ class Database:
                 JOIN events e ON e.id = r.event_id
                 WHERE r.status = 'queued'
                   AND e.status = 'active'
+                  AND e.blacklisted = 0
                 ORDER BY r.trigger_at ASC
                 """
             ).fetchall()
@@ -654,10 +749,11 @@ class Database:
         retry_count: int | None = None,
         last_error: str | None = None,
         sent_at: datetime | None = None,
-    ) -> None:
+        expected_status: ReminderStatus | None = None,
+    ) -> bool:
         now_iso = format_utc_iso(utc_now())
         with self.connect() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE reminders
                 SET status = ?,
@@ -665,7 +761,7 @@ class Database:
                     last_error = ?,
                     sent_at = COALESCE(?, sent_at),
                     updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND (? IS NULL OR status = ?)
                 """,
                 (
                     status.value,
@@ -674,8 +770,11 @@ class Database:
                     format_utc_iso(sent_at) if sent_at else None,
                     now_iso,
                     reminder_id,
+                    expected_status,
+                    expected_status,
                 ),
             )
+            return cursor.rowcount > 0
 
     def record_sync_run(self, started_at: datetime, finished_at: datetime, report_json: str) -> None:
         with self.connect() as conn:
@@ -698,9 +797,29 @@ class Database:
                 "report": json.loads(row["report_json"]),
             }
 
+    def get_monitoring_settings(
+        self, *, connection: sqlite3.Connection | None = None
+    ) -> MonitoringSettings | None:
+        with self.connect() if connection is None else nullcontext(connection) as conn:
+            row = conn.execute("SELECT settings_json FROM monitoring_settings WHERE id = 1").fetchone()
+            return MonitoringSettings.model_validate_json(row["settings_json"]) if row else None
+
+    def save_monitoring_settings(
+        self, settings: MonitoringSettings, *, connection: sqlite3.Connection
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO monitoring_settings (id, settings_json) VALUES (1, ?)
+            ON CONFLICT (id) DO UPDATE SET settings_json = excluded.settings_json
+            """,
+            (settings.model_dump_json(),),
+        )
+
     def reconcile_watched_games(
         self,
         watched_games: list[str],
+        *,
+        connection: sqlite3.Connection | None = None,
     ) -> tuple[int, list[EventRecord]]:
         """Mute active events of unwatched games (without deleting them) and restore re-watched ones.
 
@@ -713,7 +832,7 @@ class Database:
         muted_count = 0
         restored_events: list[EventRecord] = []
 
-        with self.connect() as conn:
+        with self.connect() if connection is None else nullcontext(connection) as conn:
             if not watched_games:
                 rows = conn.execute(
                     "SELECT * FROM events WHERE status = 'muted' AND unwatched_muted = 1"

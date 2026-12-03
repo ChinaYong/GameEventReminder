@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 
 class EventType(StrEnum):
@@ -78,6 +78,27 @@ class ReminderStatus(StrEnum):
     MUTED = "muted"
 
 
+VersionOpeningKind = Literal["actual", "scheduled", "maintenance"]
+
+
+class VersionOpening(BaseModel):
+    time: AwareDatetime
+    url: str
+    kind: VersionOpeningKind
+
+    @property
+    def priority(self) -> int:
+        return ("maintenance", "scheduled", "actual").index(self.kind)
+
+
+class VersionStart(BaseModel):
+    version: str
+    region: str
+    other_notes: str | None = None
+    other_needs_review: bool = False
+    opening: VersionOpening | None = None
+
+
 class RawEvent(BaseModel):
     """Normalized event output produced by any Source provider."""
 
@@ -93,6 +114,17 @@ class RawEvent(BaseModel):
     needs_review: bool = False
     is_structured_source: bool = False
     raw_payload: dict[str, Any] | None = None
+    version_start: VersionStart | None = None
+
+    def apply_version_opening(self, opening: VersionOpening) -> None:
+        reference = self.version_start
+        assert reference is not None
+        reference.opening = opening
+        self.start_time = opening.time
+        self.needs_review = reference.other_needs_review
+        label = "实际开服" if opening.kind == "actual" else "预计开服"
+        source_note = f"{reference.version} 版本{label}（来源 {opening.url}）"
+        self.notes = " | ".join(note for note in (reference.other_notes, source_note) if note)
 
 
 class EventRecord(BaseModel):
@@ -111,6 +143,7 @@ class EventRecord(BaseModel):
     status: EventStatus = EventStatus.ACTIVE
     manual_locked: bool = False
     needs_review: bool = False
+    blacklisted: bool = False
     created_at: datetime
     updated_at: datetime
 

@@ -9,9 +9,9 @@ import httpx
 
 from ger.config import AppConfig
 from ger.db import Database
-from ger.models import DispatchReport, EventRecord, ReminderRecord, ReminderStatus
+from ger.models import DispatchReport, EventRecord, EventStatus, ReminderRecord, ReminderStatus
 from ger.notifiers import BaseNotifier, NotificationMessage, create_notifier
-from ger.reminders import rebuild_reminders_for_event, reconcile_end_only_reminders
+from ger.reminders import reconcile_monitoring
 from ger.time_utils import format_local, get_zone, utc_now
 
 logger = logging.getLogger(__name__)
@@ -171,10 +171,7 @@ def enqueue_due_reminders(
     Returns (checked, queued, skipped).
     """
     current = now or utc_now()
-    _, restored = db.reconcile_watched_games(config.watched_games)
-    for ev in restored:
-        rebuild_reminders_for_event(db, config, ev, now=current)
-    reconcile_end_only_reminders(db, config, now=current)
+    reconcile_monitoring(db, config, now=current)
 
     due_items = db.list_due_reminders(current)
     queued = 0
@@ -189,16 +186,19 @@ def enqueue_due_reminders(
         event_ended = event.end_time is not None and event.end_time <= current
 
         if event_ended or reminder.trigger_at < cutoff:
-            db.mark_reminder_status(
+            updated = db.mark_reminder_status(
                 reminder.id,
                 ReminderStatus.SKIPPED,
                 last_error="Event already ended or past digest lookback window",
+                expected_status=ReminderStatus.PENDING,
             )
-            skipped += 1
+            skipped += int(updated)
             continue
 
-        db.mark_reminder_status(reminder.id, ReminderStatus.QUEUED, last_error=None)
-        queued += 1
+        updated = db.mark_reminder_status(
+            reminder.id, ReminderStatus.QUEUED, expected_status=ReminderStatus.PENDING
+        )
+        queued += int(updated)
 
     return len(due_items), queued, skipped
 
@@ -283,6 +283,7 @@ async def flush_digest_queue(
                     new_status,
                     retry_count=next_retry,
                     last_error=err_note,
+                    expected_status=ReminderStatus.QUEUED,
                 )
             report.failed = len(valid_items)
 
@@ -326,10 +327,7 @@ async def dispatch_due_reminders(
         )
 
     # Realtime mode
-    _, restored = db.reconcile_watched_games(config.watched_games)
-    for ev in restored:
-        rebuild_reminders_for_event(db, config, ev, now=current)
-    reconcile_end_only_reminders(db, config, now=current)
+    reconcile_monitoring(db, config, now=current)
 
     due_items = db.list_due_reminders(current)
     report = DispatchReport(
@@ -346,7 +344,11 @@ async def dispatch_due_reminders(
         return report
 
     async def _process(http_client: httpx.AsyncClient) -> None:
-        for reminder, event in due_items:
+        for reminder, original_event in due_items:
+            event = db.get_event(original_event.id)
+            if event is None or event.status != EventStatus.ACTIVE or event.blacklisted:
+                report.skipped += 1
+                continue
             rule = config.get_reminder_rule(event.game, event.event_type)
             grace_cutoff = current - timedelta(minutes=rule.grace_period_minutes)
 
@@ -394,6 +396,7 @@ async def dispatch_due_reminders(
                     new_status,
                     retry_count=next_retry,
                     last_error="; ".join(errors),
+                    expected_status=ReminderStatus.PENDING,
                 )
                 report.failed += 1
 

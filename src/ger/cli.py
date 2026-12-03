@@ -39,6 +39,7 @@ def _configure_logging(verbose: bool) -> None:
 def _load(config_path: str) -> tuple[AppConfig, Database]:
     cfg = load_config(config_path)
     db = Database(cfg.db_path)
+    cfg.apply_monitoring_settings(db.get_monitoring_settings())
     return cfg, db
 
 

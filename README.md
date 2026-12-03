@@ -83,6 +83,9 @@ ger dispatch
 - `DELETE /events/{id}`：删除事件
 - `POST /sync` / `GET /sync/latest`：手动触发同步 / 查看最近一次同步报告
 - `POST /dispatch` / `POST /notify/test`：手动触发到期推送 / 发送测试通知
+- `GET /settings/monitoring` / `PUT /settings/monitoring` 读取或保存监测游戏和活动黑名单。
+
+网页的 **监测设置** 从 `config.yaml` 读取初始值。保存后，两项设置以同一数据库里的值为准，重启和命令行任务都会读取它们。保存时立即更新待发提醒，新增监测游戏会在下一次同步时采集。
 
 ---
 

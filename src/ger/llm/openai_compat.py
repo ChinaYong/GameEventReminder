@@ -11,10 +11,7 @@ from ger.llm.base import (
     EXTRACTION_JSON_SCHEMA,
     BaseLLMClient,
     ExtractedEventBatch,
-    build_extraction_system_prompt,
-    build_extraction_user_prompt,
     format_region_label,
-    parse_extracted_batch,
     register_llm_client,
 )
 
@@ -52,6 +49,20 @@ def _deepseek_search_context(
     return content.strip() if isinstance(content, str) else "", sources
 
 
+def _format_deepseek_sources(sources: dict[str, dict[str, Any]]) -> str:
+    if not sources:
+        return ""
+    lines = ["[DeepSeek 联网来源]"]
+    for url, source in sources.items():
+        title = source.get("title")
+        lines.append(f"- {title}（{url}）" if title and title != url else f"- {url}")
+        if published_at := source.get("published_at"):
+            lines.append(f"  发布日期：{published_at}")
+        if snippet := source.get("snippet"):
+            lines.append(f"  摘要：{snippet}")
+    return "\n".join(lines)
+
+
 @register_llm_client("openai_compat")
 class OpenAICompatLLMClient(BaseLLMClient):
     DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -80,40 +91,21 @@ class OpenAICompatLLMClient(BaseLLMClient):
             timeout=self.config.timeout_seconds,
         )
 
-    async def extract_events_from_context(
+    async def complete_json(
         self,
         client: httpx.AsyncClient,
         *,
-        game: str,
-        context_text: str,
-        timezone_name: str,
-        current_local_iso: str,
-        region: str = "cn",
-        include_types: list[str] | None = None,
-        extra_instructions: str = "",
-        existing_events_text: str = "",
-    ) -> ExtractedEventBatch:
+        system_prompt: str,
+        user_prompt: str,
+        event_schema: bool = False,
+    ) -> str:
         messages = [
-            {
-                "role": "system",
-                "content": build_extraction_system_prompt(
-                    timezone_name, current_local_iso, region=region
-                ),
-            },
-            {
-                "role": "user",
-                "content": build_extraction_user_prompt(
-                    game=game,
-                    context_text=context_text,
-                    include_types=include_types,
-                    extra_instructions=extra_instructions,
-                    existing_events_text=existing_events_text,
-                ),
-            },
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
         ]
 
         response_formats: list[dict[str, Any] | None] = [{"type": "json_object"}, None]
-        if not self.supports_native_search:
+        if event_schema and not self.supports_native_search:
             response_formats.insert(
                 0,
                 {
@@ -155,10 +147,29 @@ class OpenAICompatLLMClient(BaseLLMClient):
             content = data["choices"][0]["message"]["content"]
             if not isinstance(content, str):
                 raise ValueError(f"Unexpected non-string message content from LLM '{self.config.id}'")
-            return parse_extracted_batch(content)
+            return content
 
         assert last_error is not None
         raise last_error
+
+    async def _search_web(
+        self, client: httpx.AsyncClient, prompt: str
+    ) -> tuple[str, dict[str, dict[str, Any]]]:
+        payload = {
+            "model": self.config.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "thinking": {"type": "disabled"},
+            "tools": [{"type": "deepseek_web_search"}],
+        }
+        resp = await self._post_chat_completion(client, payload)
+        resp.raise_for_status()
+        return _deepseek_search_context(resp.json())
+
+    async def search_web(self, client: httpx.AsyncClient, *, prompt: str) -> str:
+        if not self.supports_native_search:
+            return await super().search_web(client, prompt=prompt)
+        text, sources = await self._search_web(client, prompt)
+        return "\n\n".join(part for part in (text, _format_deepseek_sources(sources)) if part)
 
     async def search_and_extract_events(
         self,
@@ -188,18 +199,11 @@ class OpenAICompatLLMClient(BaseLLMClient):
                 f"搜索词：{query}\n"
                 "只汇报这条查询主题中正在进行或即将开始的内容，优先采用官方公告。"
                 "提供活动名称、明确的开始和截止时间及其时区、来源链接。"
+                "若开始时间写作某版本更新后，保留该原文、公告中的版本号和活动截止时间。"
                 "涉及兑换码时提供已公布的具体兑换码和失效时间，排除单纯的直播预告。"
             )
-            payload = {
-                "model": self.config.model,
-                "messages": [{"role": "user", "content": prompt}],
-                "thinking": {"type": "disabled"},
-                "tools": [{"type": "deepseek_web_search"}],
-            }
             try:
-                resp = await self._post_chat_completion(client, payload)
-                resp.raise_for_status()
-                text, query_sources = _deepseek_search_context(resp.json())
+                text, query_sources = await self._search_web(client, prompt)
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
                 logger.warning("DeepSeek web search failed for query '%s': %s", query, exc)
@@ -214,15 +218,7 @@ class OpenAICompatLLMClient(BaseLLMClient):
             raise RuntimeError(f"DeepSeek web search failed for '{game}': {detail}") from last_error
 
         if sources:
-            source_lines = ["[DeepSeek 联网来源]"]
-            for url, source in sources.items():
-                title = source.get("title")
-                source_lines.append(f"- {title}（{url}）" if title and title != url else f"- {url}")
-                if published_at := source.get("published_at"):
-                    source_lines.append(f"  发布日期：{published_at}")
-                if snippet := source.get("snippet"):
-                    source_lines.append(f"  摘要：{snippet}")
-            context_blocks.append("\n".join(source_lines))
+            context_blocks.append(_format_deepseek_sources(sources))
 
         return await self.extract_events_from_context(
             client,

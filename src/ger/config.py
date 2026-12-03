@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ger.models import DEFAULT_ENABLED_EVENT_TYPES, EventType, normalize_event_type
 from ger.time_utils import parse_offset
@@ -184,7 +185,38 @@ def _default_type_reminders() -> dict[str, ReminderRuleConfig]:
     }
 
 
-class AppConfig(BaseModel):
+def _clean_event_title_rules(values: dict[str, list[str]]) -> dict[str, list[str]]:
+    cleaned: dict[str, list[str]] = {}
+    for game, titles in values.items():
+        game_name = game.strip()
+        names = [title.strip() for title in titles if title.strip()]
+        if game_name and names:
+            cleaned.setdefault(game_name, []).extend(names)
+    return {game: list(dict.fromkeys(names)) for game, names in cleaned.items()}
+
+
+class MonitoringSettings(BaseModel):
+    """The configuration fields managed from the web UI."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    watched_games: list[str]
+    event_blacklist: dict[str, list[str]]
+
+    @field_validator("watched_games")
+    @classmethod
+    def _clean_watched_games(cls, values: list[str]) -> list[str]:
+        return list(dict.fromkeys(name for value in values if (name := value.strip())))
+
+    @field_validator("event_blacklist")
+    @classmethod
+    def _clean_blacklist(cls, values: dict[str, list[str]]) -> dict[str, list[str]]:
+        return _clean_event_title_rules(values)
+
+
+class AppConfig(MonitoringSettings):
+    model_config = ConfigDict(extra="ignore")
+
     timezone: str = "Asia/Shanghai"
     default_region: str = "cn"
     watched_games: list[str] = Field(default_factory=list)  # Master switch of canonical game names; empty = unrestricted
@@ -201,6 +233,7 @@ class AppConfig(BaseModel):
     type_reminders: dict[str, ReminderRuleConfig] = Field(default_factory=_default_type_reminders)
     game_reminders: dict[str, ReminderRuleConfig] = Field(default_factory=dict)
     end_only_events: dict[str, list[str]] = Field(default_factory=dict)
+    event_blacklist: dict[str, list[str]] = Field(default_factory=dict)
     llm_providers: list[LLMProviderConfig] = Field(default_factory=list)
     search_providers: list[SearchProviderConfig] = Field(default_factory=list)
     notifiers: list[NotifierConfig] = Field(default_factory=list)
@@ -222,6 +255,7 @@ class AppConfig(BaseModel):
             "type_reminders",
             "game_reminders",
             "end_only_events",
+            "event_blacklist",
             "enabled_event_types",
             "llm_providers",
             "search_providers",
@@ -234,17 +268,10 @@ class AppConfig(BaseModel):
                 del cleaned[key]
         return cleaned
 
-    @field_validator("watched_games")
-    @classmethod
-    def _clean_watched_games(cls, values: list[str]) -> list[str]:
-        seen: set[str] = set()
-        result: list[str] = []
-        for v in values:
-            name = str(v).strip()
-            if name and name not in seen:
-                seen.add(name)
-                result.append(name)
-        return result
+    def apply_monitoring_settings(self, settings: MonitoringSettings | None) -> None:
+        if settings is not None:
+            self.watched_games = settings.watched_games
+            self.event_blacklist = settings.event_blacklist
 
     def is_game_watched(self, canonical_game: str) -> bool:
         """Return True if `canonical_game` is enabled by the master switch (or switch is empty)."""
@@ -255,13 +282,18 @@ class AppConfig(BaseModel):
     @field_validator("end_only_events")
     @classmethod
     def _clean_end_only_events(cls, values: dict[str, list[str]]) -> dict[str, list[str]]:
-        cleaned: dict[str, list[str]] = {}
-        for game, titles in values.items():
-            game_name = game.strip()
-            names = [title.strip() for title in titles if title.strip()]
-            if game_name and names:
-                cleaned.setdefault(game_name, []).extend(names)
-        return {game: list(dict.fromkeys(names)) for game, names in cleaned.items()}
+        return _clean_event_title_rules(values)
+
+    def is_title_blacklisted(self, game: str, title: str) -> bool:
+        keywords = self.event_blacklist.get(game, ())
+        if not keywords:
+            return False
+        normalized_title = unicodedata.normalize("NFKC", title).casefold()
+        return any(
+            unicodedata.normalize("NFKC", keyword).casefold().strip() in normalized_title
+            for keyword in keywords
+            if keyword.strip()
+        )
 
     @field_validator("enabled_event_types")
     @classmethod

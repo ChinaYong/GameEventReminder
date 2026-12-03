@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from abc import ABC, abstractmethod
+from abc import ABC
 from typing import Any, Callable
 
 import httpx
@@ -20,6 +20,7 @@ class ExtractedEventItem(BaseModel):
     title: str
     event_type: str = EventType.INGAME_EVENT.value
     start_time: str | None = None
+    start_after_version: str | None = None
     end_time: str | None = None
     url: str | None = None
     notes: str | None = None
@@ -51,6 +52,10 @@ EXTRACTION_JSON_SCHEMA: dict[str, Any] = {
                         "type": ["string", "null"],
                         "description": "ISO-8601 开始时间，带时区偏移，如 2026-11-25T10:00:00+08:00；不确定则 null",
                     },
+                    "start_after_version": {
+                        "type": ["string", "null"],
+                        "description": "仅在开始时间为某版本更新后时填写公告中可确定的版本号，如 4.0",
+                    },
                     "end_time": {
                         "type": ["string", "null"],
                         "description": "ISO-8601 结束时间，带时区偏移，如 2026-12-08T03:59:00+08:00；单点活动或不确定则 null",
@@ -65,7 +70,7 @@ EXTRACTION_JSON_SCHEMA: dict[str, Any] = {
                     },
                     "needs_review": {
                         "type": "boolean",
-                        "description": "如果时间是估算/模糊表述（如'版本更新后'）或来源不确定，设为 true",
+                        "description": "如果有估算/模糊时间或来源不确定，设为 true；已单独填入 start_after_version 的疑点由程序处理",
                     },
                 },
                 "required": ["title", "event_type", "needs_review"],
@@ -92,6 +97,7 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
                         "enum": list(DEFAULT_ENABLED_EVENT_TYPES),
                     },
                     "start_time": {"type": "STRING", "nullable": True},
+                    "start_after_version": {"type": "STRING", "nullable": True},
                     "end_time": {"type": "STRING", "nullable": True},
                     "url": {"type": "STRING", "nullable": True},
                     "notes": {"type": "STRING", "nullable": True},
@@ -138,6 +144,9 @@ def build_extraction_system_prompt(
         "1. 严格仅依据提供的实时资料提取活动，禁止凭记忆编造日期或活动。\n"
         f"2. 默认仅提取 {region_desc} 的活动排期，忽略其他区服（除非目标区服本身即为该区服）。\n"
         "3. 所有时间必须输出为标准 ISO-8601 格式且带明确时区偏移（例如 2026-11-25T10:00:00+08:00）。\n"
+        "如果开始时间只写某版本更新后，将 start_time 设为 null，start_after_version 填写从公告正文或标题明确得到的版本号（如 4.0）。"
+        "不要猜版本号或开服时间。已经填入 start_after_version 时，needs_review 仅表示其他疑点（如截止时间需要估算）。"
+        "无法确定版本号时保留截止时间并将 needs_review 设为 true。\n"
         "4. 如果原文仅给出日期未给出具体时分，可将开始时间补为 00:00:00 或 10:00:00、结束时间补为 23:59:00，同时将 needs_review 设为 true 并在 notes 中注明。\n"
         "5. 如果开始和结束时间都无法从资料中确定，则丢弃该条，不要输出。\n"
         f"6. 严格忽略已经结束的活动（即结束时间早于 {current_local_iso} 的历史活动），仅输出当前正在进行中或即将开始的活动。\n"
@@ -169,7 +178,7 @@ def build_extraction_user_prompt(
     return "\n".join(parts)
 
 
-def parse_extracted_batch(raw_text: str) -> ExtractedEventBatch:
+def parse_llm_json(raw_text: str) -> Any:
     """Parse LLM JSON output defensively (handles markdown fences or surrounding prose)."""
     text = raw_text.strip()
     fence = _FENCE_PATTERN.search(text)
@@ -177,14 +186,17 @@ def parse_extracted_batch(raw_text: str) -> ExtractedEventBatch:
         text = fence.group(1).strip()
 
     try:
-        data = json.loads(text)
+        return json.loads(text)
     except json.JSONDecodeError:
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end == -1 or end <= start:
             raise ValueError(f"LLM did not return valid JSON: {raw_text[:200]!r}")
-        data = json.loads(text[start : end + 1])
+        return json.loads(text[start : end + 1])
 
+
+def parse_extracted_batch(raw_text: str) -> ExtractedEventBatch:
+    data = parse_llm_json(raw_text)
     if isinstance(data, list):
         data = {"events": data}
     return ExtractedEventBatch.model_validate(data)
@@ -198,7 +210,6 @@ class BaseLLMClient(ABC):
     def supports_native_search(self) -> bool:
         return False
 
-    @abstractmethod
     async def extract_events_from_context(
         self,
         client: httpx.AsyncClient,
@@ -213,6 +224,36 @@ class BaseLLMClient(ABC):
         existing_events_text: str = "",
     ) -> ExtractedEventBatch:
         """Extract structured game events from collected text/search context."""
+        text = await self.complete_json(
+            client,
+            system_prompt=build_extraction_system_prompt(
+                timezone_name, current_local_iso, region=region
+            ),
+            user_prompt=build_extraction_user_prompt(
+                game=game,
+                context_text=context_text,
+                include_types=include_types,
+                extra_instructions=extra_instructions,
+                existing_events_text=existing_events_text,
+            ),
+            event_schema=True,
+        )
+        return parse_extracted_batch(text)
+
+    async def complete_json(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        event_schema: bool = False,
+    ) -> str:
+        """Request JSON text, optionally with the standard event extraction schema."""
+        raise NotImplementedError(f"LLM provider '{self.config.id}' does not expose JSON completion")
+
+    async def search_web(self, client: httpx.AsyncClient, *, prompt: str) -> str:
+        """Retrieve grounded text and source links for a search prompt."""
+        raise NotImplementedError(f"LLM provider '{self.config.id}' has native search disabled")
 
     async def search_and_extract_events(
         self,

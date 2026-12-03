@@ -29,8 +29,6 @@ class BarkNotifier(BaseNotifier):
             payload["sound"] = self.config.sound
         if self.config.icon:
             payload["icon"] = self.config.icon
-        if message.url:
-            payload["url"] = message.url
 
         resp = await client.post(
             f"{server}/push",
